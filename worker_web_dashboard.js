@@ -1,15 +1,15 @@
 /**
  * Cloudflare Mail Hub — Bản 100% Pure JS (Zero-Dependency)
- * Dành cho việc Copy-Paste trực tiếp trên giao diện Web Cloudflare Dashboard (Edit Code)
- * mà KHÔNG cần cài Node.js / npm / wrangler hay postal-mime.
+ * Hỗ trợ song song CẢ 2 đường nhận mail Catch-all vào chung 1 D1 Database:
+ *   1. Cloudflare Email Routing (hàm email() trực tiếp khi domain trỏ NS về Cloudflare)
+ *   2. Webhook POST /inbound?token=INBOUND_KEY (nhận JSON từ ForwardEmail.net hoặc raw MIME,
+ *      KHÔNG cần đổi Nameserver về Cloudflare — chỉ cần thêm MX + TXT trên DNS gốc, chạy sau 30s!)
  *
- * Cấu hình trong Worker -> Settings trên Cloudflare Dashboard:
- *   1. Bindings -> Add -> D1 database:
- *        Variable name: DB
- *        D1 database  : mail-hub-db
- *   2. Variables and Secrets -> Add:
- *        API_KEY : chuỗi khóa bí mật tự chọn (bắt buộc)
- *        DOMAINS : danh sách domain cách nhau dấu phẩy (vd: kingone.dpdns.org)
+ * Cấu hình Variables and Secrets trong Worker -> Settings trên Cloudflare Dashboard:
+ *   - API_KEY     : Khóa bí mật để server của bạn gọi GET /otp, /new, /mail (quyền ĐỌC/XÓA)
+ *   - INBOUND_KEY : Khóa phụ chỉ dùng cho link DNS TXT forward-email=.../inbound?token=INBOUND_KEY
+ *                   (chỉ có quyền GHI thư mới vào D1, KHÔNG có quyền đọc /otp nên lộ trên DNS vẫn an toàn!)
+ *   - DOMAINS     : Danh sách domain cách nhau dấu phẩy (vd: kingone.dpdns.org)
  */
 
 const MAX_BODY_CHARS = 64000;
@@ -109,7 +109,6 @@ function decodeQuotedPrintableBytes(qpStr, isHeader = false) {
 
 export function decodeMimeWords(str = "") {
   if (!str.includes("=?")) return str.trim();
-  // Gộp các encoded-word liền kề theo RFC 2047
   const joined = str.replace(/\?=\s+=\?/g, "?==?");
   return joined
     .replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_, charset, enc, text) => {
@@ -202,7 +201,6 @@ function parseMimeEntity(rawLatin1, depth = 0) {
       const segments = bodyRaw.split(delim);
       const texts = [];
       const htmls = [];
-      // Bỏ phần preamble đầu tiên (index 0) và dừng khi gặp "--" kết thúc
       for (let i = 1; i < segments.length; i++) {
         const seg = segments[i];
         if (seg.startsWith("--")) break;
@@ -247,7 +245,6 @@ export async function parseRawEmail(rawInput) {
     bytes = new Uint8Array(ab);
   }
 
-  // Giữ 1-1 từng byte qua latin1 để tách boundary/headers chính xác trước khi decode UTF-8
   let rawLatin1 = "";
   const chunkSize = 32768;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -257,15 +254,17 @@ export async function parseRawEmail(rawInput) {
   const entity = parseMimeEntity(rawLatin1, 0);
   const subject = decodeMimeWords(entity.headers["subject"] || "");
   const from = parseFromHeader(entity.headers["from"] || "");
+  const to = parseFromHeader(entity.headers["to"] || "");
   return {
     subject,
     from,
+    to,
     text: entity.text,
     html: entity.html,
   };
 }
 
-// ==================== OTP, LINK & API HELPERS ====================
+// ==================== OTP, LINK & AUTH HELPERS ====================
 
 function jsonResponse(payload, status = 200) {
   return Response.json(payload, { status, headers: CORS_HEADERS });
@@ -296,17 +295,32 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
-export function isAuthorized(request, url, expectedKey) {
-  if (!expectedKey) return false;
+function extractRequestToken(request, url) {
   const bearer = request.headers.get("Authorization") || "";
   const headerToken = bearer.startsWith("Bearer ")
     ? bearer.slice(7).trim()
     : (request.headers.get("X-API-Key") || "").trim();
-  const token = headerToken || (url.searchParams.get("key") || "").trim();
-  if (!token) return false;
+  return (
+    headerToken ||
+    (url.searchParams.get("key") || url.searchParams.get("token") || "").trim()
+  );
+}
 
+function matchSecret(provided, expected) {
+  if (!provided || !expected) return false;
   const enc = new TextEncoder();
-  return constantTimeEqual(enc.encode(token), enc.encode(String(expectedKey)));
+  return constantTimeEqual(enc.encode(provided), enc.encode(String(expected)));
+}
+
+export function isAuthorized(request, url, expectedKey) {
+  return matchSecret(extractRequestToken(request, url), expectedKey);
+}
+
+export function isInboundAuthorized(request, url, env) {
+  const token = extractRequestToken(request, url);
+  if (env.INBOUND_KEY && matchSecret(token, env.INBOUND_KEY)) return true;
+  if (env.API_KEY && matchSecret(token, env.API_KEY)) return true;
+  return false;
 }
 
 export function normalizeSince(rawSince) {
@@ -410,6 +424,72 @@ export function extractLinks(text = "", html = "") {
   };
 }
 
+async function saveInboundMessage(db, { recipients, sender, senderName, subject, textBody, htmlBody }) {
+  const cleanText = (textBody || stripHtml(htmlBody || "")).trim();
+  const cleanHtml = htmlBody || "";
+  const otp = extractOtp(subject, cleanText);
+  const { verifyLink, links } = extractLinks(cleanText, cleanHtml);
+  const now = Date.now();
+
+  const validRecipients = [...new Set(recipients.map((r) => String(r || "").toLowerCase().trim()).filter((r) => r.includes("@")))];
+  if (validRecipients.length === 0) return 0;
+
+  const stmts = validRecipients.map((recipient) => {
+    const domain = recipient.split("@")[1] || "";
+    return db
+      .prepare(
+        `INSERT INTO emails (
+          id, recipient, domain, sender, sender_name, subject,
+          otp, verify_link, links_json, text_body, html_body, is_read, received_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        recipient,
+        domain,
+        (sender || "").toLowerCase().trim(),
+        senderName || "",
+        subject || "",
+        otp,
+        verifyLink,
+        JSON.stringify(links),
+        cleanText.slice(0, MAX_BODY_CHARS),
+        cleanHtml.slice(0, MAX_BODY_CHARS),
+        now
+      );
+  });
+
+  await db.batch(stmts);
+  return validRecipients.length;
+}
+
+function normalizeAddressList(input) {
+  const out = [];
+  if (!input) return out;
+  if (typeof input === "string") {
+    const parsed = parseFromHeader(input);
+    if (parsed.address) out.push(parsed.address);
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === "string") {
+        const parsed = parseFromHeader(item);
+        if (parsed.address) out.push(parsed.address);
+      } else if (item && typeof item === "object" && item.address) {
+        out.push(String(item.address).toLowerCase().trim());
+      }
+    }
+    return out;
+  }
+  if (typeof input === "object") {
+    if (Array.isArray(input.value)) return normalizeAddressList(input.value);
+    if (input.address) out.push(String(input.address).toLowerCase().trim());
+    else if (typeof input.text === "string") return normalizeAddressList(input.text);
+  }
+  return out;
+}
+
 function randomSlug(length = 10) {
   const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
   const bytes = new Uint8Array(length);
@@ -474,44 +554,21 @@ async function queryLatestForRecipient(db, { to, unreadOnly, sinceMs, senderFilt
 }
 
 export default {
+  // 1. Nhận trực tiếp qua Cloudflare Email Routing (nếu domain trỏ NS về Cloudflare)
   async email(message, env, ctx) {
     await ensureSchema(env.DB);
-
     const parsed = await parseRawEmail(message.raw);
-    const recipient = (message.to || "").toLowerCase().trim();
-    const domain = recipient.includes("@") ? recipient.split("@")[1] : "";
-    const sender = (parsed.from?.address || message.from || "").toLowerCase().trim();
-    const senderName = parsed.from?.name || "";
-    const subject = parsed.subject || "";
-    const htmlBody = parsed.html || "";
-    const textBody = (parsed.text || stripHtml(htmlBody)).trim();
-
-    const otp = extractOtp(subject, textBody);
-    const { verifyLink, links } = extractLinks(textBody, htmlBody);
-
-    await env.DB.prepare(
-      `INSERT INTO emails (
-        id, recipient, domain, sender, sender_name, subject,
-        otp, verify_link, links_json, text_body, html_body, is_read, received_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)`
-    )
-      .bind(
-        crypto.randomUUID(),
-        recipient,
-        domain,
-        sender,
-        senderName,
-        subject,
-        otp,
-        verifyLink,
-        JSON.stringify(links),
-        textBody.slice(0, MAX_BODY_CHARS),
-        htmlBody.slice(0, MAX_BODY_CHARS),
-        Date.now()
-      )
-      .run();
+    await saveInboundMessage(env.DB, {
+      recipients: [message.to || parsed.to?.address || ""],
+      sender: parsed.from?.address || message.from || "",
+      senderName: parsed.from?.name || "",
+      subject: parsed.subject || "",
+      textBody: parsed.text || "",
+      htmlBody: parsed.html || "",
+    });
   },
 
+  // 2. HTTP Endpoints (POST /inbound cho ForwardEmail.net + GET /otp, /new, /mail cho Server)
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -522,9 +579,84 @@ export default {
 
     if (request.method === "GET" && (path === "/" || path === "/health")) {
       await ensureSchema(env.DB);
-      return jsonResponse({ ok: true, service: "mail-hub", timestamp: Date.now() });
+      return jsonResponse({ ok: true, service: "worker-email-multi", inbound_webhook: true, timestamp: Date.now() });
     }
 
+    // POST /inbound (hoặc /webhook): Nhận JSON từ ForwardEmail.net hoặc raw MIME (Write-Only bằng INBOUND_KEY)
+    if (request.method === "POST" && (path === "/inbound" || path === "/webhook")) {
+      if (!isInboundAuthorized(request, url, env)) {
+        return jsonResponse({ ok: false, error: "Unauthorized inbound webhook" }, 401);
+      }
+      await ensureSchema(env.DB);
+
+      const contentType = (request.headers.get("Content-Type") || "").toLowerCase();
+      let inserted = 0;
+
+      if (contentType.includes("application/json")) {
+        const payload = await request.json();
+        let recipients = [
+          ...normalizeAddressList(payload.recipients),
+          ...normalizeAddressList(payload.session?.envelope?.rcptTo),
+          ...normalizeAddressList(payload.to),
+        ];
+
+        let sender = "";
+        let senderName = "";
+        if (payload.from?.value?.[0]) {
+          sender = payload.from.value[0].address || "";
+          senderName = payload.from.value[0].name || "";
+        } else if (typeof payload.from === "string") {
+          const pf = parseFromHeader(payload.from);
+          sender = pf.address;
+          senderName = pf.name;
+        }
+        if (!sender) {
+          sender = payload.session?.sender || payload.session?.envelope?.mailFrom?.address || "";
+        }
+
+        let subject = typeof payload.subject === "string" ? payload.subject : "";
+        let htmlBody = typeof payload.html === "string" ? payload.html : "";
+        let textBody = typeof payload.text === "string" ? payload.text : "";
+
+        if (!textBody && !htmlBody && typeof payload.raw === "string") {
+          const parsedRaw = await parseRawEmail(payload.raw);
+          subject = subject || parsedRaw.subject;
+          textBody = parsedRaw.text;
+          htmlBody = parsedRaw.html;
+          sender = sender || parsedRaw.from?.address || "";
+          senderName = senderName || parsedRaw.from?.name || "";
+          if (recipients.length === 0 && parsedRaw.to?.address) {
+            recipients.push(parsedRaw.to.address);
+          }
+        }
+
+        inserted = await saveInboundMessage(env.DB, {
+          recipients,
+          sender,
+          senderName,
+          subject,
+          textBody,
+          htmlBody,
+        });
+      } else {
+        // Hỗ trợ cả POST raw message/rfc822 từ Email Worker vệ tinh
+        const parsed = await parseRawEmail(request.body);
+        const envTo = request.headers.get("X-Envelope-To") || parsed.to?.address || "";
+        const envFrom = request.headers.get("X-Envelope-From") || "";
+        inserted = await saveInboundMessage(env.DB, {
+          recipients: [envTo],
+          sender: parsed.from?.address || envFrom,
+          senderName: parsed.from?.name || "",
+          subject: parsed.subject || "",
+          textBody: parsed.text || "",
+          htmlBody: parsed.html || "",
+        });
+      }
+
+      return jsonResponse({ ok: true, inserted });
+    }
+
+    // Toàn bộ các API ĐỌC / XÓA bên dưới BẮT BUỘC phải dùng API_KEY chính (INBOUND_KEY không đọc được!)
     if (!isAuthorized(request, url, env.API_KEY)) {
       return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
     }
