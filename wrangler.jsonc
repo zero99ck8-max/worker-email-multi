@@ -1,6 +1,6 @@
 {
   "name": "mail-hub",
-  "main": "worker.js",
+  "main": "worker_web_dashboard.js",
   "compatibility_date": "2026-12-01",
   "d1_databases": [
     {
