@@ -6,7 +6,7 @@
     {
       "binding": "DB",
       "database_name": "mail-hub-db",
-      "database_id": "PASTE_D1_DATABASE_ID_CUA_BAN"
+      "database_id": "DATABASE_ID"
     }
   ],
   "triggers": {
