@@ -8,7 +8,7 @@
     {
       "binding": "DB",
       "database_name": "mail-hub-db",
-      "database_id": "DATABASE_ID"
+      "database_id": "a4f06e1c-4013-4081-9355-f6f631f37b98"
     }
   ],
   "triggers": {
