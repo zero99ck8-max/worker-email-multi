@@ -1,7 +1,9 @@
 {
-  "name": "mail-hub",
+  "name": "worker-email-multi",
   "main": "worker_web_dashboard.js",
-  "compatibility_date": "2026-12-01",
+  "compatibility_date": "2026-12-14",
+  "workers_dev": true,
+  "keep_vars": true,
   "d1_databases": [
     {
       "binding": "DB",
